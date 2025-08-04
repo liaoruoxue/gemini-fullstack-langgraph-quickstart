@@ -1,48 +1,37 @@
+# backend/src/agent/state.py
+
 from __future__ import annotations
-
-from dataclasses import dataclass, field
-from typing import TypedDict, Dict, Any
-
+from typing import TypedDict, List, Dict, Any, Literal
 from langgraph.graph import add_messages
 from typing_extensions import Annotated
-
-
 import operator
 
+class ResearchTask(TypedDict):
+    """
+    Represents a single, discrete research task within the overall plan.
+    """
+    task_id: int
+    task_name: str
+    description: str
+    status: Literal["pending", "completed", "failed"]
+    result: str  # 将存储此任务执行后的研究结果摘要
+    # 'dependencies' 字段为未来更复杂的任务排序预留，第一阶段暂不强制使用
+    dependencies: List[int] 
 
 class OverallState(TypedDict):
+    """
+    The overall state of the research agent, passed between nodes in the graph.
+    """
     messages: Annotated[list, add_messages]
-    search_query: Annotated[list, operator.add]
-    web_research_result: Annotated[list, operator.add]
-    sources_gathered: Annotated[list, operator.add]
-    initial_search_query_count: int
-    max_research_loops: int
-    research_loop_count: int
-    reasoning_model: str
+    
+    research_plan: List[ResearchTask]
+    
+    # 用于在执行单个任务时，临时累积该任务的数据
+    current_task_id: int | None
+    search_queries_for_current_task: List[str]
+    results_for_current_task: List[str]
+    sources_for_current_task: List[dict]
+    
+    # 最终的结构化分析结果
     structured_analysis: Dict[str, Any]
 
-class ReflectionState(TypedDict):
-    is_sufficient: bool
-    knowledge_gap: str
-    follow_up_queries: Annotated[list, operator.add]
-    research_loop_count: int
-    number_of_ran_queries: int
-
-
-class Query(TypedDict):
-    query: str
-    rationale: str
-
-
-class QueryGenerationState(TypedDict):
-    search_query: list[Query]
-
-
-class WebSearchState(TypedDict):
-    search_query: str
-    id: str
-
-
-@dataclass(kw_only=True)
-class SearchStateOutput:
-    running_summary: str = field(default=None)  # Final report
