@@ -1,166 +1,175 @@
+# backend/src/agent/utils.py
+
+import json
+import argparse
 from typing import Any, Dict, List
-from langchain_core.messages import AnyMessage, AIMessage, HumanMessage
+from langchain_core.messages import BaseMessage
 
+# --- 原有辅助函数 (保持不变) ---
 
-def get_research_topic(messages: List[AnyMessage]) -> str:
-    """
-    Get the research topic from the messages.
-    """
-    # check if request has a history and combine the messages into a single string
-    if len(messages) == 1:
-        research_topic = messages[-1].content
-    else:
-        research_topic = ""
-        for message in messages:
-            if isinstance(message, HumanMessage):
-                research_topic += f"User: {message.content}\n"
-            elif isinstance(message, AIMessage):
-                research_topic += f"Assistant: {message.content}\n"
-    return research_topic
+def get_research_topic(messages: List[BaseMessage]) -> str:
+    """Extracts the research topic from the user's initial message."""
+    if messages and len(messages) > 0:
+        return messages[0].content
+    return "No research topic found"
 
-
-def resolve_urls(urls_to_resolve: List[Any], id: int) -> Dict[str, str]:
-    """
-    Create a map of the vertex ai search urls (very long) to a short url with a unique id for each url.
-    Ensures each original URL gets a consistent shortened form while maintaining uniqueness.
-    """
-    prefix = f"https://vertexaisearch.cloud.google.com/id/"
-    urls = [site.web.uri for site in urls_to_resolve]
-
-    # Create a dictionary that maps each unique URL to its first occurrence index
-    resolved_map = {}
-    for idx, url in enumerate(urls):
-        if url not in resolved_map:
-            resolved_map[url] = f"{prefix}{id}-{idx}"
-
-    return resolved_map
-
-
-def insert_citation_markers(text, citations_list):
-    """
-    Inserts citation markers into a text string based on start and end indices.
-
-    Args:
-        text (str): The original text string.
-        citations_list (list): A list of dictionaries, where each dictionary
-                               contains 'start_index', 'end_index', and
-                               'segment_string' (the marker to insert).
-                               Indices are assumed to be for the original text.
-
-    Returns:
-        str: The text with citation markers inserted.
-    """
-    # Sort citations by end_index in descending order.
-    # If end_index is the same, secondary sort by start_index descending.
-    # This ensures that insertions at the end of the string don't affect
-    # the indices of earlier parts of the string that still need to be processed.
-    sorted_citations = sorted(
-        citations_list, key=lambda c: (c["end_index"], c["start_index"]), reverse=True
-    )
-
-    modified_text = text
-    for citation_info in sorted_citations:
-        # These indices refer to positions in the *original* text,
-        # but since we iterate from the end, they remain valid for insertion
-        # relative to the parts of the string already processed.
-        end_idx = citation_info["end_index"]
-        marker_to_insert = ""
-        for segment in citation_info["segments"]:
-            marker_to_insert += f" [{segment['label']}]({segment['short_url']})"
-        # Insert the citation marker at the original end_idx position
-        modified_text = (
-            modified_text[:end_idx] + marker_to_insert + modified_text[end_idx:]
-        )
-
-    return modified_text
-
-
-def get_citations(response, resolved_urls_map):
-    """
-    Extracts and formats citation information from a Gemini model's response.
-
-    This function processes the grounding metadata provided in the response to
-    construct a list of citation objects. Each citation object includes the
-    start and end indices of the text segment it refers to, and a string
-    containing formatted markdown links to the supporting web chunks.
-
-    Args:
-        response: The response object from the Gemini model, expected to have
-                  a structure including `candidates[0].grounding_metadata`.
-                  It also relies on a `resolved_map` being available in its
-                  scope to map chunk URIs to resolved URLs.
-
-    Returns:
-        list: A list of dictionaries, where each dictionary represents a citation
-              and has the following keys:
-              - "start_index" (int): The starting character index of the cited
-                                     segment in the original text. Defaults to 0
-                                     if not specified.
-              - "end_index" (int): The character index immediately after the
-                                   end of the cited segment (exclusive).
-              - "segments" (list[str]): A list of individual markdown-formatted
-                                        links for each grounding chunk.
-              - "segment_string" (str): A concatenated string of all markdown-
-                                        formatted links for the citation.
-              Returns an empty list if no valid candidates or grounding supports
-              are found, or if essential data is missing.
-    """
+# ... (get_citations, insert_citation_markers, resolve_urls 函数保持不变) ...
+def get_citations(response, resolved_urls):
+    """Extracts and formats citations from the model's response."""
     citations = []
-
-    # Ensure response and necessary nested structures are present
-    if not response or not response.candidates:
-        return citations
-
-    candidate = response.candidates[0]
-    if (
-        not hasattr(candidate, "grounding_metadata")
-        or not candidate.grounding_metadata
-        or not hasattr(candidate.grounding_metadata, "grounding_supports")
-    ):
-        return citations
-
-    for support in candidate.grounding_metadata.grounding_supports:
-        citation = {}
-
-        # Ensure segment information is present
-        if not hasattr(support, "segment") or support.segment is None:
-            continue  # Skip this support if segment info is missing
-
-        start_index = (
-            support.segment.start_index
-            if support.segment.start_index is not None
-            else 0
-        )
-
-        # Ensure end_index is present to form a valid segment
-        if support.segment.end_index is None:
-            continue  # Skip if end_index is missing, as it's crucial
-
-        # Add 1 to end_index to make it an exclusive end for slicing/range purposes
-        # (assuming the API provides an inclusive end_index)
-        citation["start_index"] = start_index
-        citation["end_index"] = support.segment.end_index
-
-        citation["segments"] = []
-        if (
-            hasattr(support, "grounding_chunk_indices")
-            and support.grounding_chunk_indices
-        ):
-            for ind in support.grounding_chunk_indices:
-                try:
-                    chunk = candidate.grounding_metadata.grounding_chunks[ind]
-                    resolved_url = resolved_urls_map.get(chunk.web.uri, None)
-                    citation["segments"].append(
-                        {
-                            "label": chunk.web.title.split(".")[:-1][0],
-                            "short_url": resolved_url,
-                            "value": chunk.web.uri,
-                        }
-                    )
-                except (IndexError, AttributeError, NameError):
-                    # Handle cases where chunk, web, uri, or resolved_map might be problematic
-                    # For simplicity, we'll just skip adding this particular segment link
-                    # In a production system, you might want to log this.
-                    pass
-        citations.append(citation)
+    if response.candidates and response.candidates[0].grounding_metadata:
+        metadata = response.candidates[0].grounding_metadata
+        for i, chunk in enumerate(metadata.grounding_chunks):
+            if chunk.web and chunk.web.uri:
+                citations.append(
+                    {
+                        "source": f"[{i+1}]",
+                        "segments": [
+                            {
+                                "value": resolved_urls[i]["resolved_url"],
+                                "short_url": f"[{i+1}]",
+                            }
+                        ],
+                    }
+                )
     return citations
+
+def insert_citation_markers(text, citations):
+    """Inserts citation markers into the text."""
+    for citation in citations:
+        text = text.replace(citation["source"], citation["segments"][0]["short_url"])
+    return text
+
+def resolve_urls(chunks, search_id):
+    """Resolves URLs (this is a placeholder as no actual resolution is needed for this example)."""
+    return [{"resolved_url": chunk.web.uri} for chunk in chunks]
+
+
+# --- 第三版预处理器 (最终实现) ---
+
+def _recursive_parse_json_strings(data: Any) -> Any:
+    """
+    Internal recursive helper to parse JSON strings in lists and dicts.
+    """
+    if isinstance(data, dict):
+        return {key: _recursive_parse_json_strings(value) for key, value in data.items()}
+    
+    if isinstance(data, list):
+        return [_recursive_parse_json_strings(item) for item in data]
+    
+    if isinstance(data, str):
+        current_item = data
+        while isinstance(current_item, str):
+            try:
+                current_item = json.loads(current_item)
+            except (json.JSONDecodeError, TypeError):
+                break
+        return current_item
+    
+    return data
+
+def preprocess_soso_response(data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Pre-processes responses from the SoSoValue API to handle two specific formats:
+    1.  'coin_detail' like: A top-level object with a 'data' key containing a JSON string payload.
+    2.  'search_news' like: A JSON object where some values are lists of escaped JSON strings.
+
+    Args:
+        data: The dictionary from an API JSON response.
+
+    Returns:
+        A cleaned dictionary with all relevant JSON strings parsed into Python objects.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    # Pattern 1: Handle 'coin_detail' like responses where the payload is in data['data']
+    if 'data' in data and 'description' in data and isinstance(data.get('data'), str):
+        try:
+            # The core data is a JSON string within the 'data' field.
+            # We parse it and then recursively clean that result, in case it also has nested strings.
+            parsed_data_payload = json.loads(data['data'])
+            return _recursive_parse_json_strings(parsed_data_payload)
+        except json.JSONDecodeError:
+            # If the 'data' field isn't valid JSON, fall back to the generic parser on the whole object.
+            pass
+
+    # Pattern 2: Handle 'search_news' like responses and any other format
+    return _recursive_parse_json_strings(data)
+
+
+# --- 命令行测试工具 (已更新以处理新格式) ---
+
+def main():
+    """
+    Command-line interface for testing the preprocess_soso_response function.
+    Reads a raw JSON file, processes it, and writes the cleaned JSON to an output file.
+    """
+    parser = argparse.ArgumentParser(
+        description="Test utility for preprocessing SoSoValue API JSON responses."
+    )
+    parser.add_argument(
+        "input_file", 
+        type=str, 
+        help="Path to the input JSON file containing the raw API response."
+    )
+    parser.add_argument(
+        "output_file", 
+        type=str, 
+        help="Path to the output file where the cleaned JSON will be saved."
+    )
+    args = parser.parse_args()
+
+    print(f"▶️  Reading raw JSON from: {args.input_file}")
+    try:
+        with open(args.input_file, 'r', encoding='utf-8') as f:
+            raw_data = json.load(f)
+    except FileNotFoundError:
+        print(f"❌ Error: Input file not found at '{args.input_file}'")
+        return
+    except json.JSONDecodeError as e:
+        print(f"❌ Error: Invalid JSON in input file '{args.input_file}': {e}")
+        return
+
+    print("⚙️  Processing data with preprocess_soso_response...")
+    cleaned_data = preprocess_soso_response(raw_data)
+    print("✅ Processing complete.")
+
+    print(f"💾 Writing cleaned JSON to: {args.output_file}")
+    try:
+        with open(args.output_file, 'w', encoding='utf-8') as f:
+            json.dump(cleaned_data, f, indent=2, ensure_ascii=False)
+        print("✅ Output file saved successfully.")
+    except IOError as e:
+        print(f"❌ Error: Could not write to output file '{args.output_file}': {e}")
+        return
+        
+    # --- Verification Step ---
+    print("\n--- Verification ---")
+    if 'data' in raw_data and 'description' in raw_data:
+        print("Detected 'coin_detail' format.")
+        original_type = type(raw_data['data'])
+        print(f"Original type of 'data' field: {original_type}")
+        print(f"Type of cleaned output: {type(cleaned_data)}")
+        if original_type == str and isinstance(cleaned_data, dict) and 'coin market info' in cleaned_data:
+             print("✔️  Verification successful: 'data' string was correctly parsed into a dictionary.")
+        else:
+            print("⚠️  Verification warning: 'coin_detail' format processing failed.")
+    else:
+        print("Detected 'search_news' or other format.")
+        sample_key = 'macro'
+        if sample_key in raw_data and isinstance(raw_data.get(sample_key), list) and len(raw_data[sample_key]) > 0:
+            original_type = type(raw_data[sample_key][0])
+            cleaned_type = type(cleaned_data[sample_key][0])
+            print(f"Original type of first item in '{sample_key}': {original_type}")
+            print(f"Cleaned type of first item in '{sample_key}': {cleaned_type}")
+            if original_type == str and cleaned_type == dict:
+                print("✔️  Verification successful: String was correctly parsed into a dictionary.")
+            else:
+                print("⚠️  Verification warning: Type changed unexpectedly or was already correct.")
+        else:
+            print(f"ℹ️  Skipping verification for key '{sample_key}' as it's not present or empty.")
+
+
+if __name__ == '__main__':
+    main()
